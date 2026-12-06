@@ -1,0 +1,80 @@
+name: Keep this fork current with upstream
+
+on:
+  schedule:
+    # Monday 06:00 Australian Eastern Daylight Time (UTC+11) is Sunday 19:00 UTC.
+    - cron: "0 19 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Fetch upstream main
+        run: |
+          git remote add upstream https://github.com/NousResearch/hermes-agent.git
+          git fetch upstream main
+          git fetch origin main
+
+      - name: Fast-forward, or open a reviewed merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ahead=$(git rev-list --count upstream/main..origin/main)
+          behind=$(git rev-list --count origin/main..upstream/main)
+          echo "ahead=$ahead behind=$behind"
+          if [ "$behind" = "0" ]; then
+            echo "main already contains upstream main."
+            exit 0
+          fi
+          if [ "$ahead" = "0" ]; then
+            git push origin upstream/main:main
+            exit 0
+          fi
+          # The sync workflow itself is the only commit this fork is meant to
+          # keep. Merging upstream into main then is a normal fast-forward of
+          # main, and there is no product patch for Copilot to review.
+          unique=$(git diff --name-only upstream/main...origin/main)
+          if [ "$unique" = ".github/workflows/upstream-sync.yml" ]; then
+            git checkout -B sync-auto origin/main
+            if ! git merge --no-ff upstream/main -m "Merge upstream hermes-agent main"; then
+              echo "Merge conflicts. Leaving main untouched."
+              exit 1
+            fi
+            git push origin HEAD:main
+            exit 0
+          fi
+          open=$(gh pr list --repo "${GITHUB_REPOSITORY}" --base main --state open --search "Sync upstream hermes-agent" --json number --jq 'length')
+          if [ "$open" != "0" ]; then
+            echo "An upstream sync pull request is already open."
+            exit 0
+          fi
+          branch="sync/upstream-$(date -u +%Y%m%d)"
+          git checkout -B "$branch" origin/main
+          if ! git merge --no-ff upstream/main -m "Merge upstream hermes-agent main"; then
+            echo "Merge conflicts. Leaving main untouched."
+            exit 1
+          fi
+          git push -u origin "$branch"
+          printf '%s\n' \
+            'This fork has commits that are not in Nous Research main, so this merge is not applied automatically.' \
+            '' \
+            'Copilot is the reviewer. Merge it only after that review. A conflict fails this job and leaves main where it is.' \
+            '' \
+            'Ares on Android, and any other app that pins a Hermes runtime archive, does not follow this branch until that pin is changed on purpose.' \
+            > /tmp/sync-pr-body.txt
+          url=$(gh pr create --repo "${GITHUB_REPOSITORY}" --base main --head "$branch" --reviewer @copilot --title "Sync upstream hermes-agent main" --body-file /tmp/sync-pr-body.txt)
+          echo "$url"
+          number=${url##*/}
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/pulls/${number}/copilot-code-review" -f review_effort=balanced || true
