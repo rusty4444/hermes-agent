@@ -142,6 +142,9 @@ def _(rid, params: dict) -> dict:
     with _profile_db(params) as db:
         if db is None:
             return _ok(rid, {"projects": [], "active_id": None, "scoped_session_ids": []})
+        if params.get("per_project_limit") is not None:
+            from tui_gateway.project_tree_paging import handle_projects_tree_paged
+            return handle_projects_tree_paged(rid, params, db)
         tree, active_id = _stamped_project_tree(
             db, params, preview_limit=int(params.get("preview_limit") or 3), hydrate=False,
             session_limit=int(params.get("session_limit") or 2000), include_discovered=True)
@@ -158,11 +161,15 @@ def _(rid, params: dict) -> dict:
     with _profile_db(params) as db:
         if db is None:
             return _ok(rid, {"project": None})
+        if params.get("limit") is not None or params.get("cursor") is not None:
+            from tui_gateway.project_tree_paging import handle_project_sessions_paged
+            return handle_project_sessions_paged(rid, params, db, project_id)
         # Drill-in only needs the entered project: skip the zero-session discovery tier.
         tree, _active = _stamped_project_tree(
             db, params, preview_limit=0, hydrate=True,
-            session_limit=int(params.get("session_limit") or 5000), include_discovered=False)
-        return _ok(rid, {"project": next((p for p in tree["projects"] if p["id"] == project_id), None)})
+            session_limit=int(params.get("session_limit") or 5000), include_discovered=False,
+            only_project_id=project_id)
+        return _ok(rid, {"project": next(iter(tree["projects"]), None)})
 
 
 # ── config.get — one getter per key returning the result payload.
@@ -435,7 +442,7 @@ def _(rid, params: dict) -> dict:
     unknown -> ``ok=False``."""
     try:
         from hermes_cli.runtime_provider import resolve_runtime_provider
-        from hermes_cli.auth import has_usable_secret
+        from hermes_cli.runtime_readiness import missing_credentials_suffix, runtime_has_credentials
         from hermes_cli.main import _has_any_provider_configured
         requested = str(params.get("provider") or "").strip() or None
 
@@ -464,11 +471,7 @@ def _(rid, params: dict) -> dict:
             if (not provider_configured and provider == "bedrock"
                     and source in {"iam-role", "aws-sdk-default-chain"}):
                 return fail("No Hermes provider is configured.", source)
-            api_key = runtime.get("api_key")
-            api_key_text = "" if callable(api_key) else str(api_key or "").strip()
-            if not (callable(api_key) or api_key_text in {"aws-sdk", "no-key-required"}
-                    or has_usable_secret(api_key_text) or bool(runtime.get("command"))):
-                from hermes_cli.runtime_readiness import missing_credentials_suffix
+            if not runtime_has_credentials(runtime):
                 return fail(f"No usable credentials found for {blamed}.{missing_credentials_suffix(blamed)}",
                             runtime.get("source"))
             from hermes_cli.anon_auth import route_is_welcome_host

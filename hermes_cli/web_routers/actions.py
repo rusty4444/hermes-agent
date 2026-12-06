@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Request
 
 from hermes_cli.config import format_docker_update_message, recommended_update_command_for_method
+from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_cli.update_contract import COMMIT_BUILD_UPDATE_MESSAGE, is_commit_build
 from hermes_cli.version_info import get_version_info
 from hermes_cli.web_deps import LateState, late
@@ -184,6 +185,12 @@ async def gateway_migrate():
     return {"ok": True, "pid": proc.pid, "name": "gateway-migrate"}
 
 
+# ``hermes gateway migrate --backends`` (old dashboard/serve -> the gateway's Webapp): same gate as above.
+from hermes_cli.web_routers import backend_migration as _backend_migration
+
+router.include_router(_backend_migration.router)
+
+
 @router.post("/api/gateway/drain")
 async def gateway_drain(request: Request):
     """Begin or cancel an external (NAS-driven) gateway drain.
@@ -294,8 +301,9 @@ async def check_hermes_update(force: bool = False, profile: Optional[str] = None
     current_version, behind (commits behind, 0 = up to date, -1 = unknown count,
     null = check could not run), update_available, can_apply (git only — the
     dashboard button can apply in place), update_command, message (guidance for
-    non-applyable methods) and, for git installs that are behind, commits
-    [{sha, summary, author, at}] (additive; existing consumers ignore it).
+    non-applyable methods), channel/branch/source_version/ahead_of_release when
+    the check completed, and for git installs that are behind, commits
+    [{sha, summary, author, at}] (additive; existing consumers ignore them).
     """
     if is_commit_build(_server_path("PROJECT_ROOT")):
         return {
@@ -336,33 +344,37 @@ async def check_hermes_update(force: bool = False, profile: Optional[str] = None
         with _config_profile_scope(profile):
             status = await asyncio.to_thread(check_for_updates, force=force)
         behind = status.get("behind")
-    except Exception:
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a failed check answers behind: null (the outage is a SystemExit)
         _log.exception("Update check failed")
         behind = None
 
     payload["behind"] = behind
     if behind is None:
         payload["message"] = "Couldn't reach the update source — try again later."
-    elif behind == 0 and status.get("held"):
-        version = status.get("sourceVersion")
-        payload.update(held=status["held"], source_version=version,
-                       message=f"This build is newer than {_source_release_label(status)}, which predates the gateway "
-                               "runtime its sessions use. It stays on this build until a newer release ships.")
-    elif behind == 0:
-        payload["message"] = "You're on the latest version."
     else:
-        payload["update_available"] = True
-        if status.get("rollback"):
-            # A stable release this build already contains: applying it moves back.
-            payload.update(rollback_to=status.get("sourceVersion"),
-                           message=f"This build is newer than {_source_release_label(status)}. "
-                                   "Updating moves it back to that release.")
-        # "What's changed" for the desktop's remote update overlay; best-effort
-        # (empty list on any failure). Channel + release name pick its notes source.
-        payload.update(channel=status.get("channel"), branch=status.get("branch"),
-                       source_version=status.get("sourceVersion"))
-        payload["commits"] = [{**row, "sha": row["sha"][:7], "at": row["at"] // 1000}
-                              for row in status.get("commits", [])[:20]]
+        payload.update(
+            channel=status.get("channel"),
+            branch=status.get("branch"),
+            source_version=status.get("sourceVersion"),
+            ahead_of_release=status.get("aheadOfRelease"),
+        )
+        if behind == 0 and status.get("held"):
+            payload.update(
+                held=status["held"],
+                message=f"This build is newer than {_source_release_label(status)}, which predates the gateway "
+                        "runtime its sessions use. It stays on this build until a newer release ships.",
+            )
+        elif behind == 0:
+            payload["message"] = "You're on the latest version."
+        else:
+            payload["update_available"] = True
+            if status.get("rollback"):
+                # A stable release this build already contains: applying it moves back.
+                payload.update(rollback_to=status.get("sourceVersion"),
+                               message=f"This build is newer than {_source_release_label(status)}. "
+                                       "Updating moves it back to that release.")
+            payload["commits"] = [{**row, "sha": row["sha"][:7], "at": row["at"] // 1000}
+                                  for row in status.get("commits", [])[:20]]
     return payload
 
 
@@ -380,6 +392,41 @@ def _completed_exit_code(
         # a null clients time out on. ``partial`` maps to exit 1 like the CLI.
         return 0 if receipt["outcome"] == "success" else 1
     return None
+
+
+def _import_report(log_path: Path, pid: Optional[int]) -> dict[str, Any]:
+    """What a keep-host import reported in its own section of the action log (the one this dashboard
+    spawned as *pid*): its undo point as soon as it exists (also when the import fails), the
+    messaging platforms ``--messaging-off`` switched off, how many scheduled jobs ``--routines-paused``
+    paused, and a gateway that did not start again."""
+    from hermes_cli.backup_keep_host import (
+        GATEWAY_DOWN_LINE, MESSAGING_OFF_LINE, ROUTINES_PAUSED_LINE, UNDO_POINT_LINE,
+    )
+    from hermes_cli.web_server_gateway import _ACTION_LOG_STARTS
+    report: dict[str, Any] = {"undo_archive": None}
+    start = _ACTION_LOG_STARTS.get("import")
+    if start is None or start[0] != pid:
+        return report
+    try:
+        with log_path.open("rb") as log:
+            log.seek(start[1])
+            section = log.read(_ACTION_LOG_TAIL_MAX_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return report
+    lines = section.lstrip("\n").split("\n=== import started", 1)[0].splitlines()
+    report["undo_archive"] = next((line[len(UNDO_POINT_LINE):].strip() for line in lines
+                                   if line.startswith(UNDO_POINT_LINE)), None)
+    off = next((line[len(MESSAGING_OFF_LINE):] for line in lines if line.startswith(MESSAGING_OFF_LINE)), None)
+    if off is not None:
+        report["messaging_off"] = [name.strip() for name in off.split(",") if name.strip()]
+    paused = next((line[len(ROUTINES_PAUSED_LINE):].strip() for line in lines
+                   if line.startswith(ROUTINES_PAUSED_LINE)), None)
+    if paused is not None and paused.isdigit():
+        report["routines_paused"] = int(paused)
+    down = next((line[len(GATEWAY_DOWN_LINE):].strip() for line in lines if line.startswith(GATEWAY_DOWN_LINE)), None)
+    if down is not None:
+        report["gateway_down"] = down
+    return report
 
 
 @status_router.get("/api/actions/{name}/status")
@@ -437,6 +484,8 @@ async def get_action_status(name: str, lines: int = 200):
             _finish_action(name, exit_code, pid)
 
     response = {"name": name, "running": running, "exit_code": exit_code, "pid": pid, "lines": tail}
+    if name == "import":
+        response.update(_import_report(log_dir / log_file_name, pid))
     if durable_update_action_id:
         response["action_id"] = durable_update_action_id
     if update_receipt_summary is not None:
