@@ -31,6 +31,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          git config user.name "Hermes"
+          git config user.email "hermes@samrusselltech.net"
           ahead=$(git rev-list --count upstream/main..origin/main)
           behind=$(git rev-list --count origin/main..upstream/main)
           echo "ahead=$ahead behind=$behind"
